@@ -1,0 +1,21 @@
+# Build directories
+build/
+out/
+.vs/
+CMakeUserPresets.json
+
+# Binaries & debug symbols
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.idb
+
+# Capture & test outputs
+*.csv
+*.json
+*.etl
+*.log
