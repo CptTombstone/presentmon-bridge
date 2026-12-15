@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -32,8 +33,33 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+enum class StopReason : int {
+    None = 0,
+    Stdin = 1,
+    Signal = 2,
+    IdleTimeout = 3,
+    FullscreenLost = 4,
+};
+
+const char* StopReasonToString(StopReason r) {
+    switch (r) {
+        case StopReason::Stdin:          return "stdin";
+        case StopReason::Signal:         return "signal";
+        case StopReason::IdleTimeout:    return "idle_timeout";
+        case StopReason::FullscreenLost: return "fullscreen_lost";
+        default:                         return "stdin";
+    }
+}
+
 std::atomic<bool> g_stopRequested{false};
+std::atomic<int> g_stopReason{static_cast<int>(StopReason::None)};
 std::mutex g_stdoutMutex;
+
+void RequestStop(StopReason reason) {
+    int expected = static_cast<int>(StopReason::None);
+    g_stopReason.compare_exchange_strong(expected, static_cast<int>(reason));
+    g_stopRequested.store(true);
+}
 
 // --- String & JSON Utilities ---
 
@@ -205,7 +231,7 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
         case CTRL_BREAK_EVENT:
         case CTRL_CLOSE_EVENT:
         case CTRL_SHUTDOWN_EVENT:
-            g_stopRequested.store(true);
+            RequestStop(StopReason::Signal);
             return TRUE;
         default:
             return FALSE;
@@ -221,14 +247,14 @@ void StdinReaderWorker() {
     while (!g_stopRequested.load()) {
         if (std::fgets(buf, sizeof(buf), stdin) == nullptr) {
             if (stopOnEof) {
-                g_stopRequested.store(true);
+                RequestStop(StopReason::Stdin);
             }
             break;
         }
         std::string line = ToLowerAscii(TrimAscii(buf));
         if (line == "stop" || line == "quit" || line == "exit" ||
             line.find("\"stop\"") != std::string::npos) {
-            g_stopRequested.store(true);
+            RequestStop(StopReason::Stdin);
             break;
         }
     }
@@ -296,6 +322,108 @@ bool IsPidAlive(uint32_t pid) {
     CloseHandle(hProc);
     return ok && (exitCode == STILL_ACTIVE);
 }
+
+struct WindowRectSize {
+    int width = 0;
+    int height = 0;
+};
+
+std::string FormatSwapChainHex(uint64_t addr) {
+    char hbuf[32];
+    std::snprintf(hbuf, sizeof(hbuf), "0x%016llx", static_cast<unsigned long long>(addr));
+    return hbuf;
+}
+
+std::optional<WindowRectSize> FindFullscreenWindowForPid(uint32_t targetPid) {
+    struct EnumCtx {
+        uint32_t pid = 0;
+        std::optional<WindowRectSize> match;
+    } ctx{targetPid, std::nullopt};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lParam);
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+                return TRUE;
+            }
+            DWORD winPid = 0;
+            GetWindowThreadProcessId(hwnd, &winPid);
+            if (static_cast<uint32_t>(winPid) != c->pid) {
+                return TRUE;
+            }
+            RECT rc{};
+            if (!GetWindowRect(hwnd, &rc)) {
+                return TRUE;
+            }
+            int w = static_cast<int>(rc.right - rc.left);
+            int h = static_cast<int>(rc.bottom - rc.top);
+            if (w <= 0 || h <= 0) {
+                return TRUE;
+            }
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if (!mon) {
+                return TRUE;
+            }
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoA(mon, &mi)) {
+                return TRUE;
+            }
+            int monW = static_cast<int>(mi.rcMonitor.right - mi.rcMonitor.left);
+            int monH = static_cast<int>(mi.rcMonitor.bottom - mi.rcMonitor.top);
+            if (monW > 0 && monH > 0 && w >= monW && h >= monH) {
+                c->match = WindowRectSize{w, h};
+                return FALSE;  // Found matching fullscreen window
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    return ctx.match;
+}
+
+void EnablePerMonitorDpiAwareness() {
+    HMODULE user32 = GetModuleHandleA("user32.dll");
+    if (!user32) return;
+    using SetDpiFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    auto fn = reinterpret_cast<SetDpiFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+    if (fn) {
+        fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+struct SwapChainGateState {
+    std::deque<double> timestampsMs;
+
+    bool PushAndCheck(double tsMs, double windowMs, size_t requiredFrames, double maxGapMs, double& outFps, std::optional<double> fallbackFrameMs) {
+        if (!timestampsMs.empty()) {
+            double gap = tsMs - timestampsMs.back();
+            if (gap > maxGapMs || gap < -5000.0) {
+                timestampsMs.clear();
+            }
+        }
+        timestampsMs.push_back(tsMs);
+        while (!timestampsMs.empty() && (tsMs - timestampsMs.front()) > windowMs) {
+            timestampsMs.pop_front();
+        }
+        if (timestampsMs.size() >= requiredFrames) {
+            if (timestampsMs.size() >= 2) {
+                double spanMs = timestampsMs.back() - timestampsMs.front();
+                if (spanMs > 1.0) {
+                    outFps = static_cast<double>(timestampsMs.size() - 1) / (spanMs / 1000.0);
+                    return true;
+                }
+            }
+            if (fallbackFrameMs.has_value() && *fallbackFrameMs > 0.0) {
+                outFps = 1000.0 / *fallbackFrameMs;
+            } else {
+                outFps = 0.0;
+            }
+            return true;
+        }
+        return false;
+    }
+};
 
 // --- Introspection & Metric Reading Helpers ---
 
@@ -1033,6 +1161,37 @@ struct BridgeSession {
         return (it != frameSlotByField.end()) ? &frameSlots[it->second] : nullptr;
     }
 
+    bool HasSwapChainField() const {
+        return FindFrameSlot(FrameField::SwapChain) != nullptr;
+    }
+
+    uint64_t ReadFrameSwapChain(const uint8_t* blob) const {
+        if (const auto* sl = FindFrameSlot(FrameField::SwapChain)) {
+            return ReadUint64Blob(blob, frameElems[sl->elemIndex].dataOffset, sl->dataType);
+        }
+        return 0;
+    }
+
+    std::optional<double> ReadFrameTimeMs(const uint8_t* blob) const {
+        if (const auto* sl = FindFrameSlot(FrameField::TimeInSeconds)) {
+            double v = ReadNumericBlob(blob, frameElems[sl->elemIndex].dataOffset, sl->dataType);
+            if (std::isfinite(v)) {
+                return ConvertToSeconds(v, sl->unit) * 1000.0;
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<double> ReadFrameBetweenPresentsMs(const uint8_t* blob) const {
+        if (const auto* sl = FindFrameSlot(FrameField::MsBetweenPresents)) {
+            double v = ReadNumericBlob(blob, frameElems[sl->elemIndex].dataOffset, sl->dataType);
+            if (std::isfinite(v) && v > 0.0) {
+                return ConvertToMilliseconds(v, sl->unit);
+            }
+        }
+        return std::nullopt;
+    }
+
     std::string FormatFrameRow(
         const uint8_t* blob,
         const std::string& appName,
@@ -1054,11 +1213,8 @@ struct BridgeSession {
         };
 
         std::string swapHex;
-        if (const auto* sl = FindFrameSlot(FrameField::SwapChain)) {
-            uint64_t addr = ReadUint64Blob(blob, frameElems[sl->elemIndex].dataOffset, sl->dataType);
-            char hbuf[32];
-            std::snprintf(hbuf, sizeof(hbuf), "0x%016llx", static_cast<unsigned long long>(addr));
-            swapHex = hbuf;
+        if (HasSwapChainField()) {
+            swapHex = FormatSwapChainHex(ReadFrameSwapChain(blob));
         }
 
         std::string runtimeStr = "Unknown";
@@ -1161,6 +1317,10 @@ struct CliOptions {
     std::string telemetryJsonPath;
     uint32_t pollMs = 250;
     uint32_t waitTimeoutSec = 0;
+    bool requireFullscreen = false;
+    double lockMinFps = 20.0;
+    uint32_t lockWindowMs = 1000;
+    uint32_t autoStopIdleMs = 0;
     bool showHelp = false;
     bool inspectOnly = false;
 };
@@ -1176,6 +1336,10 @@ void PrintUsage() {
         "  --telemetry-output <path.json> Optional. Output path for telemetry summary JSON\n"
         "  --poll-ms <int>                Optional. Hardware telemetry poll interval in ms (default: 250)\n"
         "  --wait-timeout-sec <int>       Optional. Lock-on wait timeout in sec (default: 0 = infinite)\n"
+        "  --require-fullscreen           Optional. Require a visible monitor-sized window before locking\n"
+        "  --lock-min-fps <float>         Optional. Min sustained FPS per swapchain to lock (default: 20.0, 0 = immediate)\n"
+        "  --lock-window-ms <int>         Optional. Sliding window in ms for sustained lock gate (default: 1000)\n"
+        "  --auto-stop-idle-ms <int>      Optional. Auto-stop if locked swapchain idles for N ms (default: 0 = disabled)\n"
         "  --inspect                      Print PresentMon SDK session, GPU, and registered metrics as JSON\n"
         "  -h, --help                     Show this help message and exit\n");
 }
@@ -1226,6 +1390,36 @@ bool ParseCli(int argc, char** argv, CliOptions& opts, std::string& errOut) {
                 return false;
             }
             opts.waitTimeoutSec = static_cast<uint32_t>(parsed);
+        } else if (arg == "--require-fullscreen") {
+            opts.requireFullscreen = true;
+        } else if (arg == "--lock-min-fps") {
+            const char* v = needVal("--lock-min-fps");
+            if (!v) return false;
+            char* endPtr = nullptr;
+            double parsed = std::strtod(v, &endPtr);
+            if (endPtr == v || !std::isfinite(parsed) || parsed < 0.0) {
+                errOut = "--lock-min-fps must be a non-negative number";
+                return false;
+            }
+            opts.lockMinFps = parsed;
+        } else if (arg == "--lock-window-ms") {
+            const char* v = needVal("--lock-window-ms");
+            if (!v) return false;
+            int parsed = std::atoi(v);
+            if (parsed <= 0) {
+                errOut = "--lock-window-ms must be a positive integer";
+                return false;
+            }
+            opts.lockWindowMs = static_cast<uint32_t>(parsed);
+        } else if (arg == "--auto-stop-idle-ms") {
+            const char* v = needVal("--auto-stop-idle-ms");
+            if (!v) return false;
+            int parsed = std::atoi(v);
+            if (parsed < 0) {
+                errOut = "--auto-stop-idle-ms must be >= 0";
+                return false;
+            }
+            opts.autoStopIdleMs = static_cast<uint32_t>(parsed);
         } else {
             errOut = "Unknown argument: " + arg;
             return false;
@@ -1253,6 +1447,7 @@ bool WriteTelemetrySummaryFile(
     uint32_t lockedPid,
     const std::string& lockedExe,
     uint64_t totalFrames,
+    StopReason stopReason,
     const TelemetrySnapshot& tele) {
     namespace fs = std::filesystem;
     try {
@@ -1266,6 +1461,7 @@ bool WriteTelemetrySummaryFile(
             << "  \"process\": \"" << JsonEscape(lockedExe.empty() ? opts.processName : lockedExe) << "\",\n"
             << "  \"pid\": " << lockedPid << ",\n"
             << "  \"frames\": " << totalFrames << ",\n"
+            << "  \"stop_reason\": \"" << StopReasonToString(stopReason) << "\",\n"
             << "  \"output_csv\": \"" << JsonEscape(opts.outputCsvPath) << "\",\n"
             << "  \"api_version\": \"" << JsonEscape(bridge.apiVersionStr) << "\",\n"
             << "  \"gpu_name\": \"" << JsonEscape(bridge.intro.selectedGpuName) << "\",\n"
@@ -1285,6 +1481,7 @@ bool WriteTelemetrySummaryFile(
 int main(int argc, char** argv) {
     // Unbuffered stdout for immediate JSON-line delivery to parent processes
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    EnablePerMonitorDpiAwareness();
 
     CliOptions opts;
     std::string cliErr;
@@ -1378,10 +1575,19 @@ int main(int argc, char** argv) {
     State state = State::WaitingForProcess;
     bool emittedWaitingForProcess = false;
     std::map<uint32_t, std::string> trackedCandidates;
+    std::map<std::pair<uint32_t, uint64_t>, SwapChainGateState> lockTrackers;
     uint32_t lockedPid = 0;
     std::string lockedExe = opts.processName;
+    std::optional<uint64_t> lockedSwapChain;
     uint64_t totalFrames = 0;
     TelemetrySnapshot telemetry;
+
+    constexpr double kMaxLockGapMs = 200.0;
+    const size_t requiredLockFrames = (opts.lockMinFps <= 0.0)
+        ? 1u
+        : std::max<size_t>(1u, static_cast<size_t>(std::ceil(
+            opts.lockMinFps * static_cast<double>(opts.lockWindowMs) / 1000.0)));
+    const double lockWindowMsD = static_cast<double>(opts.lockWindowMs);
 
     constexpr uint32_t kFrameBatchCap = 512;
     std::vector<uint8_t> frameBuffer(static_cast<size_t>(bridge.frameBlobSize) * kFrameBatchCap, 0);
@@ -1390,6 +1596,20 @@ int main(int argc, char** argv) {
     auto lastProcScan = Clock::time_point{};
     auto lastTelePoll = Clock::time_point{};
     auto lastHeartbeat = Clock::now();
+    auto lastLockedFrameTime = Clock::now();
+    auto lastFsCheck = Clock::time_point{};
+    std::optional<Clock::time_point> fullscreenLostSince;
+    uint64_t framesSinceLastTelePoll = 0;
+
+    auto clearTrackersForPid = [&](uint32_t pid) {
+        for (auto it = lockTrackers.begin(); it != lockTrackers.end();) {
+            if (it->first.first == pid) {
+                it = lockTrackers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
 
     auto stopAllTracked = [&]() {
         if (!bridge.session) return;
@@ -1397,6 +1617,7 @@ int main(int argc, char** argv) {
             pmStopTrackingProcess(bridge.session, kv.first);
         }
         trackedCandidates.clear();
+        lockTrackers.clear();
         if (lockedPid != 0) {
             pmStopTrackingProcess(bridge.session, lockedPid);
         }
@@ -1405,6 +1626,7 @@ int main(int argc, char** argv) {
     auto tryReopenSession = [&](PM_STATUS triggerStatus) -> bool {
         EmitError(PmStatusToString(triggerStatus), "PresentMon session interrupted; attempting to reopen.");
         trackedCandidates.clear();
+        lockTrackers.clear();
         std::string rc, rm;
         if (!bridge.OpenAndRegister(opts.pollMs, rc, rm)) {
             EmitError(rc, rm);
@@ -1415,36 +1637,46 @@ int main(int argc, char** argv) {
             PM_STATUS ts = pmStartTrackingProcess(bridge.session, lockedPid);
             if (ts != PM_STATUS_SUCCESS && ts != PM_STATUS_ALREADY_TRACKING_PROCESS) {
                 lockedPid = 0;
+                lockedSwapChain.reset();
                 state = State::WaitingForProcess;
                 emittedWaitingForProcess = false;
             }
         } else {
+            lockedSwapChain.reset();
             state = State::WaitingForProcess;
             emittedWaitingForProcess = false;
         }
         return true;
     };
 
-    auto drainFramesForPid = [&](uint32_t pid, const std::string& exeName, bool writeCsv) -> std::pair<uint64_t, PM_STATUS> {
-        uint64_t drained = 0;
+    auto drainFramesForPid = [&](
+        uint32_t pid,
+        const std::string& exeName,
+        bool writeCsv,
+        std::optional<uint64_t> filterSwapChain = std::nullopt) -> std::pair<uint64_t, PM_STATUS> {
+        uint64_t written = 0;
+        const bool canFilterSc = filterSwapChain.has_value() && bridge.HasSwapChainField();
         while (true) {
             uint32_t count = kFrameBatchCap;
             PM_STATUS st = pmConsumeFrames(bridge.frameQuery, pid, frameBuffer.data(), &count);
             if (st != PM_STATUS_SUCCESS) {
-                return {drained, st};
+                return {written, st};
             }
             if (count == 0) {
-                return {drained, PM_STATUS_SUCCESS};
+                return {written, PM_STATUS_SUCCESS};
             }
             if (writeCsv) {
                 for (uint32_t i = 0; i < count; ++i) {
                     const uint8_t* blob = frameBuffer.data() + static_cast<size_t>(i) * bridge.frameBlobSize;
+                    if (canFilterSc && bridge.ReadFrameSwapChain(blob) != *filterSwapChain) {
+                        continue;
+                    }
                     csvOut << bridge.FormatFrameRow(blob, exeName, pid, telemetry) << "\n";
+                    ++written;
                 }
             }
-            drained += count;
             if (count < kFrameBatchCap) {
-                return {drained, PM_STATUS_SUCCESS};
+                return {written, PM_STATUS_SUCCESS};
             }
         }
     };
@@ -1477,6 +1709,7 @@ int main(int argc, char** argv) {
                 for (auto it = trackedCandidates.begin(); it != trackedCandidates.end();) {
                     if (aliveSet.find(it->first) == aliveSet.end()) {
                         pmStopTrackingProcess(bridge.session, it->first);
+                        clearTrackersForPid(it->first);
                         it = trackedCandidates.erase(it);
                     } else {
                         ++it;
@@ -1529,28 +1762,93 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Poll frames across all tracked candidates; lock onto the first PID that presents a frame
+            // Poll frames across tracked candidates; discard all pre-lock frames and evaluate
+            // fullscreen + sustained-FPS per-swapchain lock gating before entering Locked.
             if (state == State::WaitingForFrames && !g_stopRequested.load()) {
                 for (const auto& kv : trackedCandidates) {
                     uint32_t candPid = kv.first;
                     const std::string& candExe = kv.second;
-                    // Prime telemetry before writing first locked frame batch
-                    if (now - lastTelePoll >= std::chrono::milliseconds(opts.pollMs)) {
-                        bridge.PollTelemetry(candPid, telemetry);
-                        lastTelePoll = now;
+
+                    std::optional<WindowRectSize> fsWin;
+                    if (opts.requireFullscreen) {
+                        fsWin = FindFullscreenWindowForPid(candPid);
+                        if (!fsWin.has_value()) {
+                            // Drain and discard UI/tooltip frames so ring buffer stays fresh,
+                            // without advancing the lock gate until fullscreen window exists.
+                            clearTrackersForPid(candPid);
+                            auto [_, dst] = drainFramesForPid(candPid, candExe, false);
+                            if (dst == PM_STATUS_SESSION_NOT_OPEN || dst == PM_STATUS_PIPE_ERROR) {
+                                if (!tryReopenSession(dst)) {
+                                    exitCode = 1;
+                                    g_stopRequested.store(true);
+                                }
+                                break;
+                            }
+                            continue;
+                        }
                     }
-                    auto [nFrames, st] = drainFramesForPid(candPid, candExe, true);
-                    if (st == PM_STATUS_SESSION_NOT_OPEN || st == PM_STATUS_PIPE_ERROR) {
-                        if (!tryReopenSession(st)) {
+
+                    bool didLock = false;
+                    uint64_t matchedSwapChain = 0;
+                    double matchedLockFps = 0.0;
+                    PM_STATUS consumeSt = PM_STATUS_SUCCESS;
+
+                    while (!didLock) {
+                        uint32_t count = kFrameBatchCap;
+                        consumeSt = pmConsumeFrames(bridge.frameQuery, candPid, frameBuffer.data(), &count);
+                        if (consumeSt != PM_STATUS_SUCCESS || count == 0) {
+                            break;
+                        }
+                        double fallbackNowMs = std::chrono::duration<double, std::milli>(Clock::now() - startTime).count();
+                        for (uint32_t i = 0; i < count; ++i) {
+                            const uint8_t* blob = frameBuffer.data() + static_cast<size_t>(i) * bridge.frameBlobSize;
+                            uint64_t scAddr = bridge.ReadFrameSwapChain(blob);
+                            double tsMs = bridge.ReadFrameTimeMs(blob).value_or(fallbackNowMs + static_cast<double>(i) * 0.001);
+                            auto& gate = lockTrackers[{candPid, scAddr}];
+                            double lockFps = 0.0;
+                            if (gate.PushAndCheck(
+                                    tsMs,
+                                    lockWindowMsD,
+                                    requiredLockFrames,
+                                    kMaxLockGapMs,
+                                    lockFps,
+                                    bridge.ReadFrameBetweenPresentsMs(blob))) {
+                                didLock = true;
+                                matchedSwapChain = scAddr;
+                                matchedLockFps = lockFps;
+                                // Seed telemetry cleanly on lock, then write any remaining post-lock
+                                // frames in this batch belonging to the locked swapchain.
+                                bridge.PollTelemetry(candPid, telemetry);
+                                lastTelePoll = Clock::now();
+                                const bool canFilterSc = bridge.HasSwapChainField();
+                                for (uint32_t j = i + 1; j < count; ++j) {
+                                    const uint8_t* remBlob = frameBuffer.data() + static_cast<size_t>(j) * bridge.frameBlobSize;
+                                    if (canFilterSc && bridge.ReadFrameSwapChain(remBlob) != matchedSwapChain) {
+                                        continue;
+                                    }
+                                    csvOut << bridge.FormatFrameRow(remBlob, candExe, candPid, telemetry) << "\n";
+                                    ++totalFrames;
+                                }
+                                break;
+                            }
+                        }
+                        if (count < kFrameBatchCap) {
+                            break;
+                        }
+                    }
+
+                    if (consumeSt == PM_STATUS_SESSION_NOT_OPEN || consumeSt == PM_STATUS_PIPE_ERROR) {
+                        if (!tryReopenSession(consumeSt)) {
                             exitCode = 1;
                             g_stopRequested.store(true);
                         }
                         break;
                     }
-                    if (nFrames > 0) {
+
+                    if (didLock) {
                         lockedPid = candPid;
                         lockedExe = candExe;
-                        totalFrames += nFrames;
+                        lockedSwapChain = matchedSwapChain;
                         // Stop tracking non-presenting sibling candidates
                         for (const auto& other : trackedCandidates) {
                             if (other.first != lockedPid) {
@@ -1558,32 +1856,34 @@ int main(int argc, char** argv) {
                             }
                         }
                         trackedCandidates.clear();
+                        lockTrackers.clear();
                         state = State::Locked;
-                        lastHeartbeat = now;
+                        auto lockNow = Clock::now();
+                        lastHeartbeat = lockNow;
+                        lastLockedFrameTime = lockNow;
+                        lastFsCheck = lockNow;
+                        fullscreenLostSince.reset();
+                        framesSinceLastTelePoll = 0;
                         csvOut.flush();
 
                         std::ostringstream oss;
                         oss << "{\"event\":\"locked\",\"process\":\"" << JsonEscape(lockedExe)
                             << "\",\"pid\":" << lockedPid
-                            << ",\"frames\":" << totalFrames << "}";
+                            << ",\"frames\":" << totalFrames
+                            << ",\"swapchain\":\"" << FormatSwapChainHex(matchedSwapChain) << "\""
+                            << ",\"lock_fps\":" << FormatFixed(matchedLockFps, 1);
+                        if (fsWin.has_value()) {
+                            oss << ",\"fullscreen_window\":{\"w\":" << fsWin->width
+                                << ",\"h\":" << fsWin->height << "}";
+                        }
+                        oss << "}";
                         EmitJsonLine(oss.str());
                         break;
                     }
                 }
             }
         } else if (state == State::Locked) {
-            if (now - lastTelePoll >= std::chrono::milliseconds(opts.pollMs)) {
-                PM_STATUS pst = bridge.PollTelemetry(lockedPid, telemetry);
-                lastTelePoll = now;
-                if (pst == PM_STATUS_SESSION_NOT_OPEN || pst == PM_STATUS_PIPE_ERROR) {
-                    if (!tryReopenSession(pst)) {
-                        exitCode = 1;
-                        break;
-                    }
-                }
-            }
-
-            auto [nFrames, st] = drainFramesForPid(lockedPid, lockedExe, true);
+            auto [nFrames, st] = drainFramesForPid(lockedPid, lockedExe, true, lockedSwapChain);
             if (st == PM_STATUS_SESSION_NOT_OPEN || st == PM_STATUS_PIPE_ERROR) {
                 if (!tryReopenSession(st)) {
                     exitCode = 1;
@@ -1591,18 +1891,65 @@ int main(int argc, char** argv) {
                 }
             } else if (nFrames > 0) {
                 totalFrames += nFrames;
+                framesSinceLastTelePoll += nFrames;
+                lastLockedFrameTime = now;
             }
 
-            // Detect process exit while recording and re-arm cleanly
+            // Only accumulate telemetry polls into telemetry_summary when at least one new
+            // locked-swapchain frame arrived since the previous poll (prevents idle-tail dilution).
+            if (now - lastTelePoll >= std::chrono::milliseconds(opts.pollMs)) {
+                lastTelePoll = now;
+                if (framesSinceLastTelePoll > 0) {
+                    PM_STATUS pst = bridge.PollTelemetry(lockedPid, telemetry);
+                    framesSinceLastTelePoll = 0;
+                    if (pst == PM_STATUS_SESSION_NOT_OPEN || pst == PM_STATUS_PIPE_ERROR) {
+                        if (!tryReopenSession(pst)) {
+                            exitCode = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Auto-stop failsafe when enabled (--auto-stop-idle-ms > 0)
+            if (opts.autoStopIdleMs > 0) {
+                if (now - lastLockedFrameTime >= std::chrono::milliseconds(opts.autoStopIdleMs)) {
+                    RequestStop(StopReason::IdleTimeout);
+                    break;
+                }
+                if (opts.requireFullscreen && (now - lastFsCheck >= std::chrono::milliseconds(150))) {
+                    lastFsCheck = now;
+                    if (FindFullscreenWindowForPid(lockedPid).has_value()) {
+                        fullscreenLostSince.reset();
+                    } else {
+                        if (!fullscreenLostSince.has_value()) {
+                            fullscreenLostSince = now;
+                        } else if (now - *fullscreenLostSince >= std::chrono::milliseconds(1000)) {
+                            RequestStop(StopReason::FullscreenLost);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Detect process exit while recording
             if (now - lastProcScan >= std::chrono::milliseconds(250)) {
                 lastProcScan = now;
                 if (!IsPidAlive(lockedPid)) {
                     pmFlushFrames(bridge.session, lockedPid);
-                    auto [remFrames, _] = drainFramesForPid(lockedPid, lockedExe, true);
+                    auto [remFrames, _] = drainFramesForPid(lockedPid, lockedExe, true, lockedSwapChain);
                     totalFrames += remFrames;
                     csvOut.flush();
                     pmStopTrackingProcess(bridge.session, lockedPid);
                     lockedPid = 0;
+                    lockedSwapChain.reset();
+                    lockTrackers.clear();
+                    fullscreenLostSince.reset();
+                    framesSinceLastTelePoll = 0;
+                    if (opts.autoStopIdleMs > 0) {
+                        RequestStop(opts.requireFullscreen ? StopReason::FullscreenLost : StopReason::IdleTimeout);
+                        break;
+                    }
                     state = State::WaitingForProcess;
                     emittedWaitingForProcess = false;
                     continue;
@@ -1639,11 +1986,20 @@ int main(int argc, char** argv) {
     }
 
     // Final flush on stop
+    StopReason finalStopReason = static_cast<StopReason>(g_stopReason.load());
+    if (finalStopReason == StopReason::None) {
+        finalStopReason = StopReason::Stdin;
+    }
+
     if (bridge.session && lockedPid != 0) {
         pmFlushFrames(bridge.session, lockedPid);
-        auto [finalFrames, _] = drainFramesForPid(lockedPid, lockedExe, true);
+        auto [finalFrames, _] = drainFramesForPid(lockedPid, lockedExe, true, lockedSwapChain);
         totalFrames += finalFrames;
-        bridge.PollTelemetry(lockedPid, telemetry);
+        framesSinceLastTelePoll += finalFrames;
+        if (framesSinceLastTelePoll > 0) {
+            bridge.PollTelemetry(lockedPid, telemetry);
+            framesSinceLastTelePoll = 0;
+        }
     }
     stopAllTracked();
 
@@ -1651,7 +2007,7 @@ int main(int argc, char** argv) {
     csvOut.close();
 
     if (!opts.telemetryJsonPath.empty()) {
-        if (!WriteTelemetrySummaryFile(opts.telemetryJsonPath, opts, bridge, lockedPid, lockedExe, totalFrames, telemetry)) {
+        if (!WriteTelemetrySummaryFile(opts.telemetryJsonPath, opts, bridge, lockedPid, lockedExe, totalFrames, finalStopReason, telemetry)) {
             EmitError("IO_ERROR", "Failed to write telemetry summary JSON: " + opts.telemetryJsonPath);
         }
     }
@@ -1660,7 +2016,8 @@ int main(int argc, char** argv) {
 
     if (exitCode == 0) {
         std::ostringstream oss;
-        oss << "{\"event\":\"stopped\",\"frames\":" << totalFrames
+        oss << "{\"event\":\"stopped\",\"stop_reason\":\"" << StopReasonToString(finalStopReason)
+            << "\",\"frames\":" << totalFrames
             << ",\"output\":\"" << JsonEscape(opts.outputCsvPath)
             << "\",\"telemetry_summary\":" << telemetry.SummaryJson() << "}";
         EmitJsonLine(oss.str());

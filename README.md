@@ -53,6 +53,11 @@ The build copies `PresentMonAPI2Loader.dll` next to `build/Release/presentmon-br
 | `--telemetry-output <path.json>` | No | — | Optional JSON summary of polled hardware telemetry and run metadata |
 | `--poll-ms <int>` | No | `250` | Hardware telemetry polling interval in milliseconds (`50`–`5000`) |
 | `--wait-timeout-sec <int>` | No | `0` | Seconds to wait for lock-on before timing out (`0` = wait indefinitely until `stop`) |
+| `--require-fullscreen` | No | `false` | Require the tracked PID to own a visible monitor-sized window before locking |
+| `--lock-min-fps <float>` | No | `20.0` | Minimum sustained FPS per swapchain over `--lock-window-ms` before locking (`0` = immediate lock on first frame) |
+| `--lock-window-ms <int>` | No | `1000` | Sliding window duration (ms) for sustained-stream lock gating (max inter-frame gap `200 ms`) |
+| `--auto-stop-idle-ms <int>` | No | `0` | Auto-stop failsafe: stop cleanly if no locked-swapchain frames arrive for N ms (or fullscreen window disappears for 1000 ms when `--require-fullscreen` is set); `0` = disabled |
+| `--inspect` | No | `false` | Print PresentMon SDK version, selected GPU, registered metrics, and a sample telemetry poll as JSON |
 | `--help`, `-h` | No | — | Print usage and exit |
 
 ### Control Protocol (`stdout` / `stdin`)
@@ -62,9 +67,9 @@ One unbuffered JSON object per line on `stdout`:
 - `{"event":"session_open","api_version":"...","gpu":"..."}`
 - `{"event":"waiting_for_process","process":"LosslessScaling.exe"}`
 - `{"event":"waiting_for_frames","process":"LosslessScaling.exe","pid":1234}`
-- `{"event":"locked","process":"LosslessScaling.exe","pid":1234,"frames":1}`
+- `{"event":"locked","process":"LosslessScaling.exe","pid":1234,"frames":0,"swapchain":"0x...","lock_fps":144.0,"fullscreen_window":{"w":2560,"h":1440}}`
 - `{"event":"recording","frames":240,"gpu_power_w":310.5,"gpu_load_pct":98.0,...}` (periodic ~1s heartbeat)
-- `{"event":"stopped","frames":1850,"output":"...","telemetry_summary":{...}}`
+- `{"event":"stopped","stop_reason":"stdin","frames":1850,"output":"...","telemetry_summary":{...}}` (`stop_reason`: `"stdin"`, `"signal"`, `"idle_timeout"`, or `"fullscreen_lost"`)
 - `{"event":"error","code":"...","message":"..."}`
 
 Send `stop\n` on `stdin` (or `Ctrl+C` / `CTRL_BREAK_EVENT`) to flush remaining frames, write `--telemetry-output`, close the session cleanly, and exit `0`.
