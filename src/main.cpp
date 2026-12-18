@@ -452,7 +452,6 @@ struct DeviceMeta {
 struct IntrospectionCache {
     std::unordered_map<int, MetricMeta> metrics;
     std::vector<DeviceMeta> devices;
-    std::unordered_map<int, std::unordered_map<int, std::string>> enumNames;
     uint32_t selectedGpuId = 0;
     std::string selectedGpuName = "Unknown";
     std::string selectedGpuVendor = "Unknown";
@@ -468,25 +467,6 @@ struct IntrospectionCache {
 
         metrics.clear();
         devices.clear();
-        enumNames.clear();
-
-        if (root->pEnums && root->pEnums->pData) {
-            for (size_t i = 0; i < root->pEnums->size; ++i) {
-                const auto* en = static_cast<const PM_INTROSPECTION_ENUM*>(root->pEnums->pData[i]);
-                if (!en || !en->pKeys || !en->pKeys->pData) continue;
-                auto& tbl = enumNames[static_cast<int>(en->id)];
-                for (size_t k = 0; k < en->pKeys->size; ++k) {
-                    const auto* key = static_cast<const PM_INTROSPECTION_ENUM_KEY*>(en->pKeys->pData[k]);
-                    if (!key) continue;
-                    const char* nm = (key->pName && key->pName->pData)
-                        ? key->pName->pData
-                        : ((key->pShortName && key->pShortName->pData) ? key->pShortName->pData : nullptr);
-                    if (nm) {
-                        tbl[key->id] = nm;
-                    }
-                }
-            }
-        }
 
         if (root->pDevices && root->pDevices->pData) {
             for (size_t i = 0; i < root->pDevices->size; ++i) {
@@ -748,8 +728,6 @@ double ConvertToBytes(double val, PM_UNIT unit) {
 
 struct TelemetryStat {
     double sum = 0.0;
-    double minVal = std::numeric_limits<double>::infinity();
-    double maxVal = -std::numeric_limits<double>::infinity();
     double latest = std::numeric_limits<double>::quiet_NaN();
     uint64_t count = 0;
 
@@ -759,8 +737,6 @@ struct TelemetryStat {
         if (!positiveOnly && v < 0.0) return;
         latest = v;
         sum += v;
-        minVal = std::min(minVal, v);
-        maxVal = std::max(maxVal, v);
         ++count;
     }
 
@@ -1484,6 +1460,48 @@ bool WriteTelemetrySummaryFile(
     }
 }
 
+bool IsSessionDisconnected(PM_STATUS st) {
+    return st == PM_STATUS_SESSION_NOT_OPEN || st == PM_STATUS_PIPE_ERROR;
+}
+
+void EmitRecordingStarted(const std::string& exe, uint32_t pid, uint64_t swapChain) {
+    std::ostringstream rss;
+    rss << "{\"event\":\"recording_started\",\"process\":\"" << JsonEscape(exe)
+        << "\",\"pid\":" << pid
+        << ",\"swapchain\":\"" << FormatSwapChainHex(swapChain) << "\"}";
+    EmitJsonLine(rss.str());
+}
+
+int RunInspectMode(const CliOptions& opts) {
+    BridgeSession bridge;
+    std::string errCode, errMsg;
+    if (!bridge.OpenAndRegister(opts.pollMs, errCode, errMsg)) {
+        EmitError(errCode, errMsg);
+        return 1;
+    }
+    TelemetrySnapshot snap;
+    uint32_t selfPid = static_cast<uint32_t>(GetCurrentProcessId());
+    pmStartTrackingProcess(bridge.session, selfPid);
+    Sleep(static_cast<DWORD>(std::max<uint32_t>(300, opts.pollMs)));
+    PM_STATUS pollSt = bridge.PollTelemetry(selfPid, snap);
+    pmStopTrackingProcess(bridge.session, selfPid);
+
+    std::ostringstream oss;
+    oss << "{\"event\":\"inspect\",\"api_version\":\"" << JsonEscape(bridge.apiVersionStr)
+        << "\",\"gpu_id\":" << bridge.intro.selectedGpuId
+        << ",\"gpu\":\"" << JsonEscape(bridge.intro.selectedGpuName)
+        << "\",\"gpu_vendor\":\"" << JsonEscape(bridge.intro.selectedGpuVendor)
+        << "\",\"frame_metrics_count\":" << bridge.frameSlots.size()
+        << ",\"frame_blob_size\":" << bridge.frameBlobSize
+        << ",\"dynamic_metrics_count\":" << bridge.dynSlots.size()
+        << ",\"dynamic_blob_size\":" << bridge.dynBlobSize
+        << ",\"poll_status\":\"" << PmStatusToString(pollSt)
+        << "\",\"telemetry_summary\":" << snap.SummaryJson() << "}";
+    EmitJsonLine(oss.str());
+    bridge.Close();
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1504,33 +1522,7 @@ int main(int argc, char** argv) {
     }
 
     if (opts.inspectOnly) {
-        BridgeSession bridge;
-        std::string errCode, errMsg;
-        if (!bridge.OpenAndRegister(opts.pollMs, errCode, errMsg)) {
-            EmitError(errCode, errMsg);
-            return 1;
-        }
-        TelemetrySnapshot snap;
-        uint32_t selfPid = static_cast<uint32_t>(GetCurrentProcessId());
-        pmStartTrackingProcess(bridge.session, selfPid);
-        Sleep(static_cast<DWORD>(std::max<uint32_t>(300, opts.pollMs)));
-        PM_STATUS pollSt = bridge.PollTelemetry(selfPid, snap);
-        pmStopTrackingProcess(bridge.session, selfPid);
-
-        std::ostringstream oss;
-        oss << "{\"event\":\"inspect\",\"api_version\":\"" << JsonEscape(bridge.apiVersionStr)
-            << "\",\"gpu_id\":" << bridge.intro.selectedGpuId
-            << ",\"gpu\":\"" << JsonEscape(bridge.intro.selectedGpuName)
-            << "\",\"gpu_vendor\":\"" << JsonEscape(bridge.intro.selectedGpuVendor)
-            << "\",\"frame_metrics_count\":" << bridge.frameSlots.size()
-            << ",\"frame_blob_size\":" << bridge.frameBlobSize
-            << ",\"dynamic_metrics_count\":" << bridge.dynSlots.size()
-            << ",\"dynamic_blob_size\":" << bridge.dynBlobSize
-            << ",\"poll_status\":\"" << PmStatusToString(pollSt)
-            << "\",\"telemetry_summary\":" << snap.SummaryJson() << "}";
-        EmitJsonLine(oss.str());
-        bridge.Close();
-        return 0;
+        return RunInspectMode(opts);
     }
 
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
@@ -1692,6 +1684,33 @@ int main(int argc, char** argv) {
 
     int exitCode = 0;
 
+    // Returns true if st indicates a dropped session; sets exitCode=1 & requests stop if reopen fails.
+    auto handleDisconnect = [&](PM_STATUS st) -> bool {
+        if (!IsSessionDisconnected(st)) {
+            return false;
+        }
+        if (!tryReopenSession(st)) {
+            exitCode = 1;
+            g_stopRequested.store(true);
+        }
+        return true;
+    };
+
+    auto resetLockedTarget = [&](bool returnToWaiting) {
+        if (lockedPid != 0) {
+            pmStopTrackingProcess(bridge.session, lockedPid);
+        }
+        lockedPid = 0;
+        lockedSwapChain.reset();
+        lockTrackers.clear();
+        fullscreenLostSince.reset();
+        framesSinceLastTelePoll = 0;
+        if (returnToWaiting) {
+            state = State::WaitingForProcess;
+            emittedWaitingForProcess = false;
+        }
+    };
+
     while (!g_stopRequested.load()) {
         auto now = Clock::now();
 
@@ -1732,11 +1751,7 @@ int main(int argc, char** argv) {
                 for (const auto& c : found) {
                     if (trackedCandidates.find(c.pid) != trackedCandidates.end()) continue;
                     PM_STATUS st = pmStartTrackingProcess(bridge.session, c.pid);
-                    if (st == PM_STATUS_SESSION_NOT_OPEN || st == PM_STATUS_PIPE_ERROR) {
-                        if (!tryReopenSession(st)) {
-                            exitCode = 1;
-                            g_stopRequested.store(true);
-                        }
+                    if (handleDisconnect(st)) {
                         break;
                     }
                     if (st == PM_STATUS_SUCCESS || st == PM_STATUS_ALREADY_TRACKING_PROCESS) {
@@ -1786,11 +1801,7 @@ int main(int argc, char** argv) {
                             // without advancing the lock gate until fullscreen window exists.
                             clearTrackersForPid(candPid);
                             auto [_, dst] = drainFramesForPid(candPid, candExe, false);
-                            if (dst == PM_STATUS_SESSION_NOT_OPEN || dst == PM_STATUS_PIPE_ERROR) {
-                                if (!tryReopenSession(dst)) {
-                                    exitCode = 1;
-                                    g_stopRequested.store(true);
-                                }
+                            if (handleDisconnect(dst)) {
                                 break;
                             }
                             continue;
@@ -1849,11 +1860,7 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    if (consumeSt == PM_STATUS_SESSION_NOT_OPEN || consumeSt == PM_STATUS_PIPE_ERROR) {
-                        if (!tryReopenSession(consumeSt)) {
-                            exitCode = 1;
-                            g_stopRequested.store(true);
-                        }
+                    if (handleDisconnect(consumeSt)) {
                         break;
                     }
 
@@ -1891,11 +1898,7 @@ int main(int argc, char** argv) {
                         oss << "}";
                         EmitJsonLine(oss.str());
                         if (isRecording && opts.waitForStart) {
-                            std::ostringstream rss;
-                            rss << "{\"event\":\"recording_started\",\"process\":\"" << JsonEscape(lockedExe)
-                                << "\",\"pid\":" << lockedPid
-                                << ",\"swapchain\":\"" << FormatSwapChainHex(matchedSwapChain) << "\"}";
-                            EmitJsonLine(rss.str());
+                            EmitRecordingStarted(lockedExe, lockedPid, matchedSwapChain);
                         }
                         break;
                     }
@@ -1907,11 +1910,7 @@ int main(int argc, char** argv) {
                 if (g_startRequested.load()) {
                     // Discard any queued pre-start frames right before starting the clean recording window
                     auto [_, flushSt] = drainFramesForPid(lockedPid, lockedExe, false);
-                    if (flushSt == PM_STATUS_SESSION_NOT_OPEN || flushSt == PM_STATUS_PIPE_ERROR) {
-                        if (!tryReopenSession(flushSt)) {
-                            exitCode = 1;
-                            break;
-                        }
+                    if (handleDisconnect(flushSt)) {
                         continue;
                     }
                     isRecording = true;
@@ -1923,18 +1922,10 @@ int main(int argc, char** argv) {
                     bridge.PollTelemetry(lockedPid, telemetry);
                     lastTelePoll = now;
 
-                    std::ostringstream rss;
-                    rss << "{\"event\":\"recording_started\",\"process\":\"" << JsonEscape(lockedExe)
-                        << "\",\"pid\":" << lockedPid
-                        << ",\"swapchain\":\"" << FormatSwapChainHex(lockedSwapChain.value_or(0)) << "\"}";
-                    EmitJsonLine(rss.str());
+                    EmitRecordingStarted(lockedExe, lockedPid, lockedSwapChain.value_or(0));
                 } else {
                     auto [_, st] = drainFramesForPid(lockedPid, lockedExe, false);
-                    if (st == PM_STATUS_SESSION_NOT_OPEN || st == PM_STATUS_PIPE_ERROR) {
-                        if (!tryReopenSession(st)) {
-                            exitCode = 1;
-                            break;
-                        }
+                    if (handleDisconnect(st)) {
                         continue;
                     }
                     // If target exited or fullscreen disappeared during standby, drop back cleanly to re-lock
@@ -1943,12 +1934,7 @@ int main(int argc, char** argv) {
                         bool lostTarget = !IsPidAlive(lockedPid) ||
                             (opts.requireFullscreen && !FindFullscreenWindowForPid(lockedPid).has_value());
                         if (lostTarget) {
-                            pmStopTrackingProcess(bridge.session, lockedPid);
-                            lockedPid = 0;
-                            lockedSwapChain.reset();
-                            lockTrackers.clear();
-                            state = State::WaitingForProcess;
-                            emittedWaitingForProcess = false;
+                            resetLockedTarget(true);
                             continue;
                         }
                     }
@@ -1958,11 +1944,8 @@ int main(int argc, char** argv) {
             }
 
             auto [nFrames, st] = drainFramesForPid(lockedPid, lockedExe, true, lockedSwapChain);
-            if (st == PM_STATUS_SESSION_NOT_OPEN || st == PM_STATUS_PIPE_ERROR) {
-                if (!tryReopenSession(st)) {
-                    exitCode = 1;
-                    break;
-                }
+            if (handleDisconnect(st)) {
+                if (g_stopRequested.load()) break;
             } else if (nFrames > 0) {
                 totalFrames += nFrames;
                 framesSinceLastTelePoll += nFrames;
@@ -1976,11 +1959,8 @@ int main(int argc, char** argv) {
                 if (framesSinceLastTelePoll > 0) {
                     PM_STATUS pst = bridge.PollTelemetry(lockedPid, telemetry);
                     framesSinceLastTelePoll = 0;
-                    if (pst == PM_STATUS_SESSION_NOT_OPEN || pst == PM_STATUS_PIPE_ERROR) {
-                        if (!tryReopenSession(pst)) {
-                            exitCode = 1;
-                            break;
-                        }
+                    if (handleDisconnect(pst) && g_stopRequested.load()) {
+                        break;
                     }
                 }
             }
@@ -2014,18 +1994,12 @@ int main(int argc, char** argv) {
                     auto [remFrames, _] = drainFramesForPid(lockedPid, lockedExe, true, lockedSwapChain);
                     totalFrames += remFrames;
                     csvOut.flush();
-                    pmStopTrackingProcess(bridge.session, lockedPid);
-                    lockedPid = 0;
-                    lockedSwapChain.reset();
-                    lockTrackers.clear();
-                    fullscreenLostSince.reset();
-                    framesSinceLastTelePoll = 0;
-                    if (opts.autoStopIdleMs > 0) {
+                    bool autoStop = (opts.autoStopIdleMs > 0);
+                    resetLockedTarget(!autoStop);
+                    if (autoStop) {
                         RequestStop(opts.requireFullscreen ? StopReason::FullscreenLost : StopReason::IdleTimeout);
                         break;
                     }
-                    state = State::WaitingForProcess;
-                    emittedWaitingForProcess = false;
                     continue;
                 }
             }
@@ -2044,6 +2018,9 @@ int main(int argc, char** argv) {
                 }
                 if (telemetry.gpuTempC.HasData()) {
                     oss << ",\"gpu_temp_c\":" << FormatFixed(telemetry.gpuTempC.latest, 1);
+                }
+                if (telemetry.gpuClockMhz.HasData()) {
+                    oss << ",\"gpu_clock_mhz\":" << FormatFixed(telemetry.gpuClockMhz.latest, 0);
                 }
                 if (telemetry.vramBytes.HasData()) {
                     oss << ",\"vram_used_mb\":" << FormatFixed(telemetry.vramBytes.latest / (1024.0 * 1024.0), 1);
