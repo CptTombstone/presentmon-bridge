@@ -1,0 +1,251 @@
+name: Build and Release presentmon-bridge
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to stamp into --version (e.g. v0.2.0)'
+        required: false
+        default: 'v0.2.0'
+        type: string
+      publish:
+        description: 'Publish GitHub Release (false = build-only dry run)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve tag and verify CMake version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $cmakeText = Get-Content -Path 'CMakeLists.txt' -Raw
+          if ($cmakeText -notmatch 'project\(\s*presentmon-bridge\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+              throw 'Failed to parse project(presentmon-bridge VERSION x.y.z) from CMakeLists.txt'
+          }
+          $cmakeVersion = $Matches[1]
+          $expectedTag = "v$cmakeVersion"
+
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+              $tag = $env:GITHUB_REF_NAME.Trim()
+              if ($tag -ne $expectedTag) {
+                  throw "Version mismatch: Git tag '$tag' does not match CMakeLists.txt version '$expectedTag'"
+              }
+          } else {
+              $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { $expectedTag }
+              if ([string]::IsNullOrWhiteSpace($tag)) {
+                  throw 'Release tag input cannot be empty'
+              }
+              if ($tag -ne $expectedTag) {
+                  Write-Warning "Dispatch tag '$tag' differs from CMakeLists.txt version '$expectedTag'"
+              }
+          }
+
+          Write-Host "Resolved release tag: $tag (CMakeLists.txt: $expectedTag)"
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Fetch and unpack Intel PresentMon SDK (v2.6.1)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
+          $msiUrl = 'https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/PresentMon-v2.6.1.msi'
+          $expectedSha256 = '8638d2331265f7e2637ff96e648bed2134cba79f80fa85e40d48371584c7ade6'
+
+          $msiPath = Join-Path $env:RUNNER_TEMP 'PresentMon-v2.6.1.msi'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'presentmon-sdk-extract'
+
+          if (Test-Path -LiteralPath $extractDir) {
+              Remove-Item -LiteralPath $extractDir -Recurse -Force
+          }
+
+          Write-Host "Downloading $msiUrl ..."
+          Invoke-WebRequest -Uri $msiUrl -OutFile $msiPath
+
+          $actualSha256 = (Get-FileHash -Path $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+              Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
+              throw "PresentMon MSI SHA-256 mismatch! Expected: $expectedSha256, Actual: $actualSha256"
+          }
+          Write-Host "Verified PresentMon MSI SHA-256: $actualSha256"
+
+          $msiArgs = "/a `"$msiPath`" /qn TARGETDIR=`"$extractDir`""
+          Write-Host "Extracting MSI with: msiexec.exe $msiArgs"
+          $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+              throw "msiexec administrative extract failed with exit code $($proc.ExitCode)"
+          }
+
+          $sdkDir = $null
+          $headers = Get-ChildItem -Path $extractDir -Recurse -Filter 'PresentMonAPI.h' -File
+          foreach ($hdr in $headers) {
+              $dir = $hdr.DirectoryName
+              $hasLib = Test-Path -LiteralPath (Join-Path $dir 'PresentMonAPI2Loader.lib')
+              $hasDll = Test-Path -LiteralPath (Join-Path $dir 'PresentMonAPI2Loader.dll')
+              if ($hasLib -and $hasDll) {
+                  $sdkDir = $dir
+                  break
+              }
+          }
+
+          if (-not $sdkDir) {
+              Write-Host 'Extracted MSI contents:'
+              Get-ChildItem -Path $extractDir -Recurse | Select-Object -ExpandProperty FullName | Write-Host
+              throw "Could not locate directory containing PresentMonAPI.h, PresentMonAPI2Loader.lib, and PresentMonAPI2Loader.dll under $extractDir"
+          }
+
+          Write-Host "Located PresentMon SDK directory: $sdkDir"
+          "PRESENTMON_SDK_DIR=$sdkDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Configure and build Release
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          cmake -S . -B build -A x64 `
+            "-DPRESENTMON_SDK_DIR=$env:PRESENTMON_SDK_DIR" `
+            "-DBRIDGE_VERSION_STRING=$env:RELEASE_TAG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test binary (no PresentMon Service required)
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $releaseDir = Resolve-Path 'build/Release'
+          $exePath = Join-Path $releaseDir 'presentmon-bridge.exe'
+          $loaderDll = Join-Path $releaseDir 'PresentMonAPI2Loader.dll'
+          $forbiddenDll = Join-Path $releaseDir 'PresentMonAPI2.dll'
+
+          if (-not (Test-Path -LiteralPath $exePath)) {
+              throw "Missing executable: $exePath"
+          }
+          if (-not (Test-Path -LiteralPath $loaderDll)) {
+              throw "Missing loader DLL alongside executable: $loaderDll"
+          }
+          if (Test-Path -LiteralPath $forbiddenDll) {
+              throw "Forbidden DLL found in output directory (must never bundle PresentMonAPI2.dll): $forbiddenDll"
+          }
+
+          function Invoke-BridgeCli([string]$Exe, [string]$Arguments) {
+              $psi = [System.Diagnostics.ProcessStartInfo]::new()
+              $psi.FileName = $Exe
+              $psi.Arguments = $Arguments
+              $psi.UseShellExecute = $false
+              $psi.RedirectStandardOutput = $true
+              $psi.RedirectStandardError = $true
+              $psi.CreateNoWindow = $true
+
+              $p = [System.Diagnostics.Process]::new()
+              $p.StartInfo = $psi
+              [void]$p.Start()
+              $stderrTask = $p.StandardError.ReadToEndAsync()
+              $stdout = $p.StandardOutput.ReadToEnd()
+              $p.WaitForExit()
+              $stderr = $stderrTask.GetAwaiter().GetResult()
+              return [pscustomobject]@{
+                  ExitCode = $p.ExitCode
+                  StdOut   = $stdout
+                  StdErr   = $stderr
+              }
+          }
+
+          $verResult = Invoke-BridgeCli -Exe $exePath -Arguments '--version'
+          if ($verResult.ExitCode -ne 0) {
+              throw "--version exited with $($verResult.ExitCode). StdErr: $($verResult.StdErr)"
+          }
+          $actualVersion = $verResult.StdOut.Trim()
+          if ($actualVersion -ne $env:RELEASE_TAG) {
+              throw "--version output mismatch! Expected: '$env:RELEASE_TAG', Actual: '$actualVersion'"
+          }
+          Write-Host "Smoke test passed: --version -> $actualVersion (exit 0)"
+
+          $helpResult = Invoke-BridgeCli -Exe $exePath -Arguments '--help'
+          if ($helpResult.ExitCode -ne 0) {
+              throw "--help exited with $($helpResult.ExitCode). StdErr: $($helpResult.StdErr)"
+          }
+          Write-Host 'Smoke test passed: --help exited 0'
+
+      - name: Package ZIP and SHA-256 sidecar
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $distDir = Join-Path (Get-Location) 'dist'
+          $stageDir = Join-Path $distDir 'stage'
+          $zipName = 'presentmon-bridge-win64.zip'
+          $zipPath = Join-Path $distDir $zipName
+          $shaPath = Join-Path $distDir "$zipName.sha256"
+
+          if (Test-Path -LiteralPath $distDir) {
+              Remove-Item -LiteralPath $distDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          Copy-Item -LiteralPath 'build/Release/presentmon-bridge.exe' -Destination $stageDir
+          Copy-Item -LiteralPath 'build/Release/PresentMonAPI2Loader.dll' -Destination $stageDir
+          Copy-Item -LiteralPath 'THIRD_PARTY_NOTICES.txt' -Destination $stageDir
+
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaLine = "$zipHash  $zipName`n"
+          [System.IO.File]::WriteAllText($shaPath, $shaLine, [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "Packaged $zipPath ($zipHash)"
+          "ZIP_SHA256=$zipHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Publish GitHub Release
+        if: ${{ github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish == true) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notesTemplate = @'
+          ### Package Contents (`presentmon-bridge-win64.zip`)
+          - `presentmon-bridge.exe` (x64, static MSVC runtime `/MT`)
+          - `PresentMonAPI2Loader.dll` (Intel PresentMon SDK `v2.6.1`)
+          - `THIRD_PARTY_NOTICES.txt`
+
+          ### SHA-256 Checksum
+          ```text
+          __ZIP_SHA256__  presentmon-bridge-win64.zip
+          ```
+
+          ### Runtime Requirement
+          Requires [Intel PresentMon](https://github.com/GameTechDev/PresentMon) Service installed on Windows (`PresentMonSharedService`).
+
+          ### Third-Party Attribution
+          Bundles `PresentMonAPI2Loader.dll` from [Intel PresentMon](https://github.com/GameTechDev/PresentMon) (`v2.6.1`), Copyright (C) Intel Corporation, licensed under the MIT License. See `THIRD_PARTY_NOTICES.txt` inside the archive.
+          '@
+          $notes = $notesTemplate.Replace('__ZIP_SHA256__', $env:ZIP_SHA256)
+          [System.IO.File]::WriteAllText($notesFile, $notes, [System.Text.UTF8Encoding]::new($false))
+
+          gh release create "$env:RELEASE_TAG" `
+            dist/presentmon-bridge-win64.zip `
+            dist/presentmon-bridge-win64.zip.sha256 `
+            --target "$env:GITHUB_SHA" `
+            --title "presentmon-bridge $env:RELEASE_TAG" `
+            --notes-file "$notesFile" `
+            --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

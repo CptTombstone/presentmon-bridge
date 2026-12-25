@@ -31,7 +31,24 @@ cmake -S . -B build -DPRESENTMON_SDK_DIR="D:/SDK/PresentMon"
 cmake --build build --config Release
 ```
 
-The build copies `PresentMonAPI2Loader.dll` next to `build/Release/presentmon-bridge.exe` automatically (never bundling `PresentMonAPI2.dll`).
+The build links the MSVC runtime statically (`/MT` in Release) and copies `PresentMonAPI2Loader.dll` next to `build/Release/presentmon-bridge.exe` automatically (never bundling `PresentMonAPI2.dll`).
+
+## Releases (GitHub Actions)
+
+Releases are built and published automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) on `windows-latest`:
+
+- **Tag-push release:** Pushing a `v*` tag triggers a Release build against the pinned Intel PresentMon `v2.6.1` SDK (SHA-256 verified), runs CLI smoke tests (`--version` and `--help`), packages `presentmon-bridge-win64.zip` (`presentmon-bridge.exe`, `PresentMonAPI2Loader.dll`, `THIRD_PARTY_NOTICES.txt`) + `presentmon-bridge-win64.zip.sha256`, and publishes the GitHub Release via `gh release create`.
+- **Version consistency guard:** On tag pushes, CI verifies that the Git tag matches `v<PROJECT_VERSION>` in `CMakeLists.txt` and fails fast on mismatch.
+- **Manual dry run:** Use **Actions -> Build and Release presentmon-bridge -> Run workflow** (`workflow_dispatch`) with `publish: false` (default) to test a build without publishing a release, or `publish: true` to publish.
+
+To cut a new release:
+
+```powershell
+# 1. Bump project(presentmon-bridge VERSION X.Y.Z LANGUAGES CXX) in CMakeLists.txt
+# 2. Commit and push main
+git tag v0.2.0
+git push origin v0.2.0
+```
 
 ## Usage
 
@@ -59,6 +76,7 @@ The build copies `PresentMonAPI2Loader.dll` next to `build/Release/presentmon-br
 | `--lock-window-ms <int>` | No | `1000` | Sliding window duration (ms) for sustained-stream lock gating (max inter-frame gap `200 ms`) |
 | `--auto-stop-idle-ms <int>` | No | `0` | Auto-stop failsafe: stop cleanly if no locked-swapchain frames arrive for N ms (or fullscreen window disappears for 1000 ms when `--require-fullscreen` is set); `0` = disabled |
 | `--inspect` | No | `false` | Print PresentMon SDK version, selected GPU, registered metrics, and a sample telemetry poll as JSON |
+| `--version` | No | — | Print build version string (e.g. `v0.2.0`) to `stdout` and exit `0` |
 | `--help`, `-h` | No | — | Print usage and exit |
 
 ### Control Protocol (`stdout` / `stdin`)

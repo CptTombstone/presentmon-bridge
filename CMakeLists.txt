@@ -1,9 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
-project(presentmon-bridge VERSION 0.1.0 LANGUAGES CXX)
+if(POLICY CMP0091)
+    cmake_policy(SET CMP0091 NEW)
+endif()
+project(presentmon-bridge VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(BRIDGE_VERSION_STRING "v${PROJECT_VERSION}"
+    CACHE STRING "Version string printed by presentmon-bridge --version")
 
 set(PRESENTMON_SDK_DIR "C:/Program Files/Intel/PresentMon/SDK"
     CACHE PATH "Path to Intel PresentMon Service SDK directory containing PresentMonAPI.h and PresentMonAPI2Loader.{lib,dll}")
@@ -38,9 +44,12 @@ target_compile_definitions(presentmon-bridge PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
+    "PRESENTMON_BRIDGE_VERSION=\"${BRIDGE_VERSION_STRING}\""
 )
 
 if(MSVC)
+    set_property(TARGET presentmon-bridge PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(presentmon-bridge PRIVATE /W4 /utf-8 /EHsc)
 endif()
 

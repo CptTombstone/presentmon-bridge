@@ -29,6 +29,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifndef PRESENTMON_BRIDGE_VERSION
+#define PRESENTMON_BRIDGE_VERSION "dev"
+#endif
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -1303,6 +1307,7 @@ struct CliOptions {
     uint32_t lockWindowMs = 1000;
     uint32_t autoStopIdleMs = 0;
     bool showHelp = false;
+    bool showVersion = false;
     bool inspectOnly = false;
 };
 
@@ -1323,6 +1328,7 @@ void PrintUsage() {
         "  --lock-window-ms <int>         Optional. Sliding window in ms for sustained lock gate (default: 1000)\n"
         "  --auto-stop-idle-ms <int>      Optional. Auto-stop if locked swapchain idles for N ms (default: 0 = disabled)\n"
         "  --inspect                      Print PresentMon SDK session, GPU, and registered metrics as JSON\n"
+        "  --version                      Print version string and exit\n"
         "  -h, --help                     Show this help message and exit\n");
 }
 
@@ -1339,6 +1345,9 @@ bool ParseCli(int argc, char** argv, CliOptions& opts, std::string& errOut) {
 
         if (arg == "-h" || arg == "--help") {
             opts.showHelp = true;
+            return true;
+        } else if (arg == "--version") {
+            opts.showVersion = true;
             return true;
         } else if (arg == "--inspect") {
             opts.inspectOnly = true;
@@ -1515,6 +1524,11 @@ int main(int argc, char** argv) {
         EmitError("BAD_ARGUMENT", cliErr);
         PrintUsage();
         return 2;
+    }
+    if (opts.showVersion) {
+        std::fprintf(stdout, "%s\n", PRESENTMON_BRIDGE_VERSION);
+        std::fflush(stdout);
+        return 0;
     }
     if (opts.showHelp) {
         PrintUsage();
